@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Offline Japanese lookup against JMdict. Replaces a browser round trip with a grep.
+
+    bin/jp 終わる                 # readings, romaji, glosses, part of speech, register tags
+    bin/jp 終わる 温める マジ      # several at once
+    bin/jp --fetch                # (re-)download JMdict into raw/dict/
+    bin/jp --tags                 # list every JMdict tag and what it means
+
+Data: jmdict-simplified (JMdict English, JSON), in raw/dict/. JMdict is CC BY-SA 4.0,
+from the Electronic Dictionary Research and Development Group (EDRDG). See
+raw/dict/NOTICE.md and wiki/sources/jmdict-dataset.md.
+
+The JSON is parsed once into .cache/jmdict.tsv; later lookups scan that file only.
+
+Two caveats, both load-bearing:
+  1. A blank result means "look further", not "wrong". JMdict lists headwords, so
+     conjugated forms, contractions (〜ちゃう) and set sentences are often missing.
+     Try the dictionary form or the chunk instead.
+  2. JMdict says a word exists and how it reads. It does not say how often people
+     say it or whether it sounds stiff. That needs example sentences or a search.
+
+Romaji is generated mechanically (Hepburn, macrons). It merges おう/うう into ō/ū,
+which is wrong across a morpheme boundary (思う is omou, not omō). The final う of a
+godan verb is left unmerged; anything else, check before copying into a page.
+It also can't tell a particle は/へ/を from the syllable: こんにちは prints
+konnichiha, but the wiki writes konnichiwa (rule 3).
+"""
+import json, pathlib, subprocess, sys, unicodedata, zipfile, urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+RAW = ROOT / "raw" / "dict"
+JSON = RAW / "jmdict-eng.json"
+CACHE = ROOT / ".cache" / "jmdict.tsv"
+TAGS = ROOT / ".cache" / "jmdict-tags.json"
+API = "https://api.github.com/repos/scriptin/jmdict-simplified/releases/latest"
+
+# The register tags this wiki cares about, highlighted in output.
+REGISTER = {"col", "hon", "hum", "pol", "sl", "arch", "uk", "vulg", "fam", "fem",
+            "male", "derog", "joc", "chn", "form", "dated", "rare", "obs", "net-sl",
+            "abbr", "on-mim", "id", "yoji", "euph", "sens", "poet"}
+
+
+# ---------------------------------------------------------------- fetch
+
+def fetch():
+    with urllib.request.urlopen(API) as r:
+        rel = json.load(r)
+    asset = next(a for a in rel["assets"]
+                 if a["name"].startswith("jmdict-eng-") and a["name"][11].isdigit()
+                 and a["name"].endswith(".json.zip"))
+    RAW.mkdir(parents=True, exist_ok=True)
+    zpath = RAW / asset["name"]
+    print(f"→ {asset['name']} ({asset['size'] / 1e6:.1f} MB)", flush=True)
+    subprocess.run(["curl", "-fL", "--progress-bar", asset["browser_download_url"],
+                    "-o", str(zpath)], check=True)
+    with zipfile.ZipFile(zpath) as z:
+        member = next(n for n in z.namelist() if n.endswith(".json"))
+        with z.open(member) as src, open(JSON, "wb") as dst:
+            while chunk := src.read(1 << 20):
+                dst.write(chunk)
+    zpath.unlink()
+    write_notice(rel["tag_name"], asset["name"], asset["browser_download_url"])
+    CACHE.unlink(missing_ok=True)
+    build_cache()
+    print(f"✓ {JSON.relative_to(ROOT)} ({JSON.stat().st_size / 1e6:.0f} MB), cache built")
+
+
+def write_notice(version, name, url):
+    (RAW / "NOTICE.md").write_text(f"""# raw/dict — data notice
+
+This folder holds the JMdict English dictionary as JSON, from
+[jmdict-simplified](https://github.com/scriptin/jmdict-simplified). It is gitignored
+except this file; `bin/jp --fetch` restores it.
+
+- **Release:** {version}
+- **File:** {name}
+- **Source URL:** {url}
+- **Licence:** JMdict is the property of the Electronic Dictionary Research and
+  Development Group (EDRDG), used under the Creative Commons Attribution-ShareAlike
+  4.0 licence (CC BY-SA 4.0): https://www.edrdg.org/edrdg/licence.html
+  jmdict-simplified's conversion is also distributed under CC BY-SA 4.0.
+""")
+
+
+# ---------------------------------------------------------------- cache
+
+def build_cache():
+    if not JSON.exists():
+        sys.exit("No dictionary yet. Run: bin/jp --fetch")
+    print("building lookup cache (once)…", file=sys.stderr, flush=True)
+    data = json.loads(JSON.read_text(encoding="utf-8"))
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    TAGS.write_text(json.dumps(data.get("tags", {}), ensure_ascii=False))
+    with open(CACHE, "w", encoding="utf-8") as out:
+        for w in data["words"]:
+            kanji = [k["text"] for k in w.get("kanji", [])]
+            kana = [k["text"] for k in w.get("kana", [])]
+            common = any(k.get("common") for k in w.get("kanji", []) + w.get("kana", []))
+            senses = []
+            for s in w.get("sense", []):
+                senses.append({
+                    "pos": s.get("partOfSpeech", []),
+                    "misc": s.get("misc", []),
+                    "field": s.get("field", []),
+                    "info": s.get("info", []),
+                    "gloss": [g["text"] for g in s.get("gloss", [])],
+                })
+            forms = "\x1f".join(kanji + kana)
+            out.write(f"{forms}\t{json.dumps({'k': kanji, 'r': kana, 'c': common, 's': senses}, ensure_ascii=False)}\n")
+
+
+# ---------------------------------------------------------------- romaji
+
+_H = {
+    "あ": "a", "い": "i", "う": "u", "え": "e", "お": "o",
+    "か": "ka", "き": "ki", "く": "ku", "け": "ke", "こ": "ko",
+    "さ": "sa", "し": "shi", "す": "su", "せ": "se", "そ": "so",
+    "た": "ta", "ち": "chi", "つ": "tsu", "て": "te", "と": "to",
+    "な": "na", "に": "ni", "ぬ": "nu", "ね": "ne", "の": "no",
+    "は": "ha", "ひ": "hi", "ふ": "fu", "へ": "he", "ほ": "ho",
+    "ま": "ma", "み": "mi", "む": "mu", "め": "me", "も": "mo",
+    "や": "ya", "ゆ": "yu", "よ": "yo",
+    "ら": "ra", "り": "ri", "る": "ru", "れ": "re", "ろ": "ro",
+    "わ": "wa", "ゐ": "i", "ゑ": "e", "を": "o", "ん": "n",
+    "が": "ga", "ぎ": "gi", "ぐ": "gu", "げ": "ge", "ご": "go",
+    "ざ": "za", "じ": "ji", "ず": "zu", "ぜ": "ze", "ぞ": "zo",
+    "だ": "da", "ぢ": "ji", "づ": "zu", "で": "de", "ど": "do",
+    "ば": "ba", "び": "bi", "ぶ": "bu", "べ": "be", "ぼ": "bo",
+    "ぱ": "pa", "ぴ": "pi", "ぷ": "pu", "ぺ": "pe", "ぽ": "po",
+    "ぁ": "a", "ぃ": "i", "ぅ": "u", "ぇ": "e", "ぉ": "o", "ゔ": "vu",
+}
+_YOON = {"ゃ": "a", "ゅ": "u", "ょ": "o"}
+_SMALL_V = {"ぁ": "a", "ぃ": "i", "ぅ": "u", "ぇ": "e", "ぉ": "o"}
+_MACRON = {"a": "ā", "i": "ī", "u": "ū", "e": "ē", "o": "ō"}
+
+
+def _hira(s):
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in s)
+
+
+def romaji(kana, godan_u=False):
+    s = _hira(unicodedata.normalize("NFKC", kana))
+    syl = []  # list of romaji syllables
+    i = 0
+    while i < len(s):
+        c, nxt = s[i], s[i + 1] if i + 1 < len(s) else ""
+        if c == "っ":
+            syl.append("っ")
+        elif c == "ー":
+            if syl and syl[-1] and syl[-1][-1] in _MACRON:
+                syl[-1] = syl[-1][:-1] + _MACRON[syl[-1][-1]]
+        elif nxt in _YOON and c in _H and _H[c].endswith("i"):
+            base = _H[c][:-1]
+            base = base if base in ("sh", "ch", "j") else base + "y"
+            syl.append(base + _YOON[nxt]); i += 1
+        elif nxt in _SMALL_V and c in ("ふ", "て", "で", "う", "ヴ", "ゔ", "ち", "し", "じ", "つ"):
+            head = {"ふ": "f", "て": "t", "で": "d", "う": "w", "ゔ": "v",
+                    "ち": "ch", "し": "sh", "じ": "j", "つ": "ts"}[c]
+            if c in ("て", "で") and nxt == "ぃ":
+                syl.append(head + "i")
+            else:
+                syl.append(head + _SMALL_V[nxt])
+            i += 1
+        elif c in _H:
+            syl.append(_H[c])
+        else:
+            syl.append(c)
+        i += 1
+    # sokuon and n'
+    out = []
+    for j, x in enumerate(syl):
+        if x == "っ":
+            n = syl[j + 1] if j + 1 < len(syl) else ""
+            out.append("t" if n.startswith("ch") else (n[:1] if n[:1].isalpha() and n[:1] not in "aiueon" else "っ"))
+        elif x == "n" and j + 1 < len(syl) and syl[j + 1][:1] in ("a", "i", "u", "e", "o", "y"):
+            out.append("n'")
+        else:
+            out.append(x)
+    # long vowels: ou, oo, uu, aa, ee → macron (ei, ii stay)
+    last = len(out) - 1
+    res = []
+    for j, x in enumerate(out):
+        prev = res[-1] if res else ""
+        merge = {("o", "u"), ("o", "o"), ("u", "u"), ("a", "a"), ("e", "e")}
+        if prev and x in ("u", "o", "a", "e") and (prev[-1], x) in merge:
+            if godan_u and j == last and x == "u":
+                res.append(x)
+            else:
+                res[-1] = prev[:-1] + _MACRON[prev[-1]]
+            continue
+        res.append(x)
+    return "".join(res)
+
+
+# ---------------------------------------------------------------- lookup
+
+def tag_names():
+    try:
+        return json.loads(TAGS.read_text())
+    except OSError:
+        return {}
+
+
+def lookup(word, names):
+    hits = []
+    with open(CACHE, encoding="utf-8") as f:
+        for line in f:
+            forms, _, rest = line.partition("\t")
+            if word in forms.split("\x1f"):
+                hits.append(json.loads(rest))
+    hits.sort(key=lambda e: not e["c"])
+    if not hits:
+        print(f"{word}: no headword match. Look further — try the dictionary form or the chunk"
+              " (see wiki/sources/jmdict-dataset.md).\n")
+        return
+    for e in hits[:5]:
+        godan_u = any("v5u" in p or p == "v5u-s" for s in e["s"] for p in s["pos"])
+        head = "・".join(e["k"]) or "・".join(e["r"])
+        reads = ", ".join(f"{r} — {romaji(r, godan_u)}" for r in e["r"])
+        print(f"{head}{'  [common]' if e['c'] else ''}")
+        print(f"  {reads}")
+        for n, s in enumerate(e["s"], 1):
+            reg = [t for t in s["misc"] if t in REGISTER]
+            other = [t for t in s["misc"] if t not in REGISTER]
+            line = f"  {n}. {'; '.join(s['gloss'])}"
+            if s["pos"]:
+                line += f"  ({', '.join(s['pos'])})"
+            print(line)
+            if reg:
+                print("     register: " + ", ".join(f"{t} = {names.get(t, t)}" for t in reg))
+            if other or s["field"]:
+                print("     tags: " + ", ".join(other + s["field"]))
+            if s["info"]:
+                print("     note: " + "; ".join(s["info"]))
+    if len(hits) > 5:
+        print(f"  … {len(hits) - 5} more entries")
+    print()
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__); return
+    if argv[0] == "--fetch":
+        fetch(); return
+    if not CACHE.exists():
+        build_cache()
+    names = tag_names()
+    if argv[0] == "--tags":
+        for k, v in sorted(names.items()):
+            print(f"{k:10} {v}")
+        return
+    for w in argv:
+        lookup(w, names)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

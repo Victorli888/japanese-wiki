@@ -1,0 +1,23 @@
+# Local dictionary data (~12MB zipped, much larger unpacked), pulled by `bin/jp --fetch`.
+# Not committed: it would sit in git history forever and is one command away.
+# NOTICE.md (source, version, licence) IS committed.
+raw/dict/*
+!raw/dict/NOTICE.md
+
+# bin/jp's parsed lookup table, rebuilt from raw/dict/ on demand
+.cache/
+
+# Obsidian local config
+.obsidian/
+.trash/
+
+# macOS / editors
+.DS_Store
+._*
+*~
+*.swp
+.idea/
+.vscode/
+
+# Python bytecode
+__pycache__/
